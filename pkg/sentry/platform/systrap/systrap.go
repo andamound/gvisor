@@ -117,6 +117,10 @@ var (
 	// control goroutine.
 	latencyMonitoring sync.Once
 
+	// pendingAwake[n] counts address spaces with at least n awake contexts
+	// while n is above the live thread limit. Index zero is unused.
+	pendingAwake []atomic.Uint32
+
 	// archState stores architecture-specific details used in the platform.
 	archState sysmsg.ArchState
 
@@ -306,6 +310,9 @@ func New(opts platform.Options) (*Systrap, error) {
 		initial := gomaxprocs.Base()
 		maxSysmsgThreads = max(initial, opts.SystrapThreadReserve)
 		canGrowSysmsgThreads = maxSysmsgThreads > initial
+		if canGrowSysmsgThreads {
+			pendingAwake = make([]atomic.Uint32, maxSysmsgThreads+1)
+		}
 		sysmsgThreadLimit.Store(uint32(initial))
 		// Account for syscall thread.
 		maxChildThreads = maxSysmsgThreads + 1
@@ -434,6 +441,12 @@ func (*Systrap) RaiseConcurrency(n uint) {
 			return
 		}
 		if sysmsgThreadLimit.CompareAndSwap(old, limit) {
+			// Include contexts that stayed awake across the raise.
+			var added uint32
+			for i := old + 1; i <= limit; i++ {
+				added += pendingAwake[i].Swap(0)
+			}
+			fastpath.nrMaxAwakeStubThreads.Add(added)
 			// runtime.NumCPU can still reflect a narrower startup cpuset.
 			startLatencyMonitoring()
 			return

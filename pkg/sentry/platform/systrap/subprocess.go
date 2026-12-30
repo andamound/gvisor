@@ -105,8 +105,7 @@ type requestStub struct {
 	done chan *thread
 }
 
-// maxSysmsgThreads is the fixed capacity of the stub stack region. Use the
-// same bound for both sides of awake context accounting, even across a resize.
+// maxSysmsgThreads is the fixed capacity of the stub stack region.
 var maxSysmsgThreads int
 
 // sysmsgThreadLimit is the current per-subprocess concurrency limit.
@@ -883,20 +882,37 @@ func (t *thread) syscallIgnoreInterrupt(
 	}
 }
 
-func (s *subprocess) incAwakeContexts() {
-	nr := atomic.AddUint32(&s.contextQueue.numAwakeContexts, 1)
-	if nr > uint32(maxSysmsgThreads) {
+// accountAwakeContext applies a change at the given per-subprocess level.
+// The nth wake and its matching sleep both cross level n. Only levels up to
+// the current thread limit contribute to the fast path load.
+func accountAwakeContext(level, delta uint32) {
+	// The shared queue can contain an invalid count that wraps at zero.
+	if level == 0 {
 		return
 	}
-	fastpath.nrMaxAwakeStubThreads.Add(1)
+	if level <= sysmsgThreadLimit.Load() {
+		fastpath.nrMaxAwakeStubThreads.Add(delta)
+		return
+	}
+	if level >= uint32(len(pendingAwake)) {
+		return
+	}
+	pendingAwake[level].Add(delta)
+	// A raise may have drained this level between the first load and Add.
+	// Swap lets either side account for the change exactly once.
+	if level <= sysmsgThreadLimit.Load() {
+		fastpath.nrMaxAwakeStubThreads.Add(pendingAwake[level].Swap(0))
+	}
+}
+
+func (s *subprocess) incAwakeContexts() {
+	nr := atomic.AddUint32(&s.contextQueue.numAwakeContexts, 1)
+	accountAwakeContext(nr, 1)
 }
 
 func (s *subprocess) decAwakeContexts() {
 	nr := atomic.AddUint32(&s.contextQueue.numAwakeContexts, ^uint32(0))
-	if nr >= uint32(maxSysmsgThreads) {
-		return
-	}
-	fastpath.nrMaxAwakeStubThreads.Add(^uint32(0))
+	accountAwakeContext(nr+1, ^uint32(0))
 }
 
 // switchToApp is called from the main SwitchToApp entrypoint.

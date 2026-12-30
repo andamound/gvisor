@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -537,4 +538,83 @@ func TestKickSysmsgThreadStopsAtMaxThreads(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAwakeContextsAcrossGrowth checks the per-address-space contribution
+// to the fast path threshold, including contexts awake during a raise.
+func TestAwakeContextsAcrossGrowth(t *testing.T) {
+	// Isolate process-wide stub initialization and the fast path monitor.
+	const child = "SYSTRAP_AWAKE_CHILD"
+	if os.Getenv(child) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestAwakeContextsAcrossGrowth$")
+		cmd.Env = append(os.Environ(), child+"=1", "GOMAXPROCS=4")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("child failed: %v\n%s", err, out)
+		}
+		return
+	}
+	p, err := New(platform.Options{SystrapThreadReserve: 9, DisableFastPath: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// DisableFastPath keeps the monitor from changing this flag.
+	fastpath.stubFastPathEnabled.Store(true)
+	a := &subprocess{contextQueue: &contextQueue{}}
+	b := &subprocess{contextQueue: &contextQueue{}}
+	c := &subprocess{contextQueue: &contextQueue{}}
+	check := func(want uint32, enabled bool) {
+		t.Helper()
+		if got := fastpath.nrMaxAwakeStubThreads.Load(); got != want {
+			t.Fatalf("awake stub count = %d, want %d", got, want)
+		}
+		if got := fastpath.stubFastPath(); got != enabled {
+			t.Fatalf("stub fast path = %t, want %t", got, enabled)
+		}
+	}
+	for range 12 {
+		a.incAwakeContexts()
+	}
+	check(4, true)
+	for range 6 {
+		b.incAwakeContexts()
+	}
+	check(8, true)
+	c.incAwakeContexts()
+	check(9, false)
+	b.decAwakeContexts()
+
+	// Race changes at the sixth level with its transfer to the live count.
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 4 {
+		wg.Go(func() {
+			<-start
+			for range 100 {
+				b.incAwakeContexts()
+				b.decAwakeContexts()
+			}
+		})
+	}
+	close(start)
+	p.RaiseConcurrency(6)
+	wg.Wait()
+	check(12, true) // 6 + 5 + 1
+	p.RaiseConcurrency(12)
+	check(15, true) // 9 + 5 + 1
+	for range 12 {
+		a.decAwakeContexts()
+	}
+	check(6, true)
+	for range 5 {
+		b.decAwakeContexts()
+	}
+	c.decAwakeContexts()
+	check(0, true)
+
+	// A corrupt shared count must not turn a decrement at zero into
+	// a decrement of the global counter.
+	c.decAwakeContexts()
+	check(0, true)
+	c.incAwakeContexts()
+	check(0, true)
 }
