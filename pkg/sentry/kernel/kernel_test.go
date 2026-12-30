@@ -58,6 +58,29 @@ func newCoresTestKernel(t *testing.T, cores uint32, fixedCPUs bool) *Kernel {
 	return k
 }
 
+type resizablePlatform struct {
+	platform.Platform
+	raises []uint
+}
+
+func (p *resizablePlatform) RaiseConcurrency(n uint) {
+	p.raises = append(p.raises, n)
+}
+
+func TestRaisePlatformConcurrency(t *testing.T) {
+	k := newCoresTestKernel(t, 1, false)
+	p := &resizablePlatform{Platform: k.Platform}
+	k.Platform = p
+	for _, n := range []uint{1, 2, 4, 2, 4} {
+		if err := k.RaiseApplicationCores(n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(p.raises) != 2 || p.raises[0] != 2 || p.raises[1] != 4 {
+		t.Errorf("platform raises = %v, want [2 4]", p.raises)
+	}
+}
+
 func TestRaiseApplicationCores(t *testing.T) {
 	for _, test := range []struct {
 		name      string

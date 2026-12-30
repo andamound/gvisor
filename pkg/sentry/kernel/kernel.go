@@ -2268,8 +2268,7 @@ const MaxApplicationCores = 4096
 
 // RaiseApplicationCores raises the application CPU count and GOMAXPROCS to n.
 // Lower counts are ignored, as task CPU masks may still name the CPUs above
-// them. On systrap, each address space still runs at most the boot count of
-// threads at once.
+// them. Systrap parallelism is bounded by the stack slots reserved at boot.
 func (k *Kernel) RaiseApplicationCores(n uint) error {
 	if n == 0 || n > MaxApplicationCores {
 		return fmt.Errorf("RaiseApplicationCores called with invalid n == %d", n)
@@ -2292,6 +2291,9 @@ func (k *Kernel) raiseApplicationCores(n uint, now func() ktime.Time) {
 	// A restored count can exceed the boot GOMAXPROCS, so raise it on its own.
 	if gomaxprocs.Base() < int(n) {
 		gomaxprocs.SetBase(int(n))
+		if p, ok := k.Platform.(interface{ RaiseConcurrency(uint) }); ok {
+			p.RaiseConcurrency(n)
+		}
 	}
 	old := k.applicationCores.Load()
 	if uint32(n) <= old {

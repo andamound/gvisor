@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -426,6 +427,71 @@ func TestCreateSysmsgThreadKeepsMappedStack(t *testing.T) {
 				t.Errorf("stack range %v was freed", fr)
 			}
 		})
+	}
+}
+
+// TestGrowSysmsgThreads exercises a single address space across CPU updates.
+func TestGrowSysmsgThreads(t *testing.T) {
+	// The stub and its stack layout are initialized once per process.
+	const child = "SYSTRAP_GROW_CHILD"
+	if os.Getenv(child) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestGrowSysmsgThreads$")
+		cmd.Env = append(os.Environ(), child+"=1", "GOMAXPROCS=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("child failed: %v\n%s", err, out)
+		}
+		return
+	}
+	p, err := New(platform.Options{SystrapThreadReserve: 3, DisableFastPath: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	as, err := p.NewAddressSpace(platform.AddressSpaceOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer as.Release()
+	s := as.(*subprocess)
+	check := func(want int) {
+		t.Helper()
+		s.kickSysmsgMu.Lock()
+		defer s.kickSysmsgMu.Unlock()
+		if s.numSysmsgThreads != want {
+			t.Fatalf("got %d sysmsg threads, want %d", s.numSysmsgThreads, want)
+		}
+	}
+	// Use a separate queue so a real stub cannot consume the pending
+	// request between setting up the counters and checking the decision.
+	busy := &subprocess{contextQueue: &contextQueue{
+		numActiveContexts: 2, numActiveThreads: 1, numThreadsToWakeup: 1,
+	}}
+	if wake, n := busy.canKickSysmsgThread(); wake || n != 0 {
+		t.Errorf("before growth: got (%t, %d), want (false, 0)", wake, n)
+	}
+
+	// Exercise thread creation in the same address space under sustained
+	// excess demand, independent of the stub sleep and wake schedule.
+	atomic.StoreUint32(&s.contextQueue.numActiveContexts, 16)
+	atomic.StoreUint32(&s.contextQueue.numActiveThreads, 8)
+	s.kickSysmsgThread()
+	check(1)
+	p.RaiseConcurrency(2)
+	check(1)
+	if wake, n := busy.canKickSysmsgThread(); wake || n != 2 {
+		t.Errorf("after growth: got (%t, %d), want (false, 2)", wake, n)
+	}
+	s.kickSysmsgThread()
+	check(2)
+	p.RaiseConcurrency(1)
+	if got := p.ConcurrencyCount(); got != 2 {
+		t.Errorf("concurrency after lower limit = %d, want 2", got)
+	}
+	p.RaiseConcurrency(8)
+	s.kickSysmsgThread()
+	s.kickSysmsgThread()
+	check(3)
+	if got := p.ConcurrencyCount(); got != 3 {
+		t.Errorf("concurrency = %d, want 3", got)
 	}
 }
 
